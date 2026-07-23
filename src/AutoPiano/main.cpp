@@ -1,76 +1,83 @@
+﻿#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
 
-#include <iostream>
+#include <windows.h>
+#include <windowsx.h>
+#include <commdlg.h>
+#include <commctrl.h>
+#include <dwmapi.h>
+#include <shellapi.h>
+#include <mmsystem.h>
 
 #include <string>
 #include <vector>
-#include <chrono>
+#include <fstream>
+#include <sstream>
 #include <cmath>
-#include <unordered_set>
+#include <cstdio>
 
-#include <easyx.h>
+#include <MidiFile/MidiFile.h>
 
-#include <MIDIFile/MidiFile.h>
-#include <windows.h>
+#pragma comment(linker,"\"/manifestdependency:type='win32' \
+name='Microsoft.Windows.Common-Controls' version='6.0.0.0' \
+processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'\"")
 
-HWND hwnd;
+#pragma comment(lib, "comctl32.lib")
+#pragma comment(lib, "comdlg32.lib")
+#pragma comment(lib, "dwmapi.lib")
+#pragma comment(lib, "gdi32.lib")
+#pragma comment(lib, "user32.lib")
+#pragma comment(lib, "kernel32.lib")
+#pragma comment(lib, "winmm.lib")
 
-void sendKeyMessageDown(int key)
-{
-    PostMessage(hwnd, WM_KEYUP, key, 0);
-    PostMessage(hwnd, WM_KEYDOWN, key, 0);
-}
+static constexpr int KEY_COUNT = 36;
+static constexpr int BASE_PITCH = 36;
 
-void sendKeyMessageUp(int key)
-{
-    PostMessage(hwnd, WM_KEYUP, key, 0);
-}
+static constexpr UINT_PTR TIMER_PLAYBACK = 1;
+static constexpr UINT_PTR TIMER_POLL = 2;
 
-int keyList[36] = {
+static constexpr int BTN_OPEN = 100;
+static constexpr int BTN_PLAY = 101;
+static constexpr int BTN_STOP = 102;
+static constexpr int BTN_SELECT_WIN = 103;
+static constexpr int BTN_REFRESH = 104;
+static constexpr int STATIC_WIN = 110;
+static constexpr int STATIC_TIME = 111;
+static constexpr int STATIC_STATUS = 112;
+
+static int keyList[KEY_COUNT] = {
     188, 76, 190, 186, 191, 73, 57, 79, 48, 80, 189, 219,
-    90, 83, 88, 68, 67, 86, 71, 66, 72, 78, 74, 77,
-    81, 50, 87, 51, 69, 82, 53, 84, 54, 89, 55, 85
+     90, 83,  88,  68,  67, 86, 71, 66, 72, 78, 74,  77,
+     81, 50,  87,  51,  69, 82, 53, 84, 54, 89, 55,  85
 };
 
-enum class NOTEType
-{
-    NOTE_ON = 1,
-    NOTE_OFF = 0
-};
-class NOTE
-{
-public:
+enum class NOTEType { NOTE_ON = 1, NOTE_OFF = 0 };
+
+struct NOTE {
     int pitch = 0;
     float time = 0.0f;
-    int color = 0; // HSL:h
+    int color = 0;
     NOTEType type = NOTEType::NOTE_ON;
-
-    NOTE() : pitch(0), time(0.0f), type(NOTEType::NOTE_ON), color(0) {}
-    NOTE(int pitch, float time, NOTEType type, int color) : pitch(pitch), time(time), type(type), color(color) {}
+    NOTE() = default;
+    NOTE(int p, float t, NOTEType ty, int c) : pitch(p), time(t), type(ty), color(c) {}
 };
 
-class NOTEL
-{
-public:
+struct NOTEL {
     int pitch = 0;
     float stime = 0.0f;
     float etime = 0.0f;
     int color = 0;
-
-    NOTEL() : pitch(0), stime(0.0f), etime(0.0f) {}
-    NOTEL(int pitch, float stime, float etime, int color) : pitch(pitch), stime(stime), etime(etime), color(color) {}
+    NOTEL() = default;
+    NOTEL(int p, float s, float e, int c) : pitch(p), stime(s), etime(e), color(c) {}
 };
 
-bool operator==(const NOTE& a, const NOTE& b)
-{
+static bool operator==(const NOTE& a, const NOTE& b) {
     return a.pitch == b.pitch && a.time == b.time && a.type == b.type;
 }
 
-void addNote(std::vector<NOTE>& notes, NOTE note)
-{
-    for (int i = 0; i < (int)notes.size(); i++)
-    {
-        if (note.time < notes[i].time)
-        {
+static void addNote(std::vector<NOTE>& notes, const NOTE& note) {
+    for (size_t i = 0; i < notes.size(); i++) {
+        if (note.time < notes[i].time) {
             notes.insert(notes.begin() + i, note);
             return;
         }
@@ -78,599 +85,1018 @@ void addNote(std::vector<NOTE>& notes, NOTE note)
     notes.push_back(note);
 }
 
-int pitchCorrection(int pitch)
-{
-    if (pitch < 36)
-        return pitch % 12 + 36;
-    if (pitch > 71)
-        return pitch % 12 + 60;
+static int pitchCorrection(int pitch) {
+    if (pitch < BASE_PITCH) return pitch % 12 + BASE_PITCH;
+    if (pitch > 71) return pitch % 12 + 60;
     return pitch;
 }
 
-void removeDuplicates(std::vector<NOTE>& vec)
-{
+static void removeDuplicates(std::vector<NOTE>& vec) {
     for (size_t i = 0; i < vec.size(); ++i)
         for (size_t j = i + 1; j < vec.size(); ++j)
-            if (vec[i] == vec[j])
-            {
+            if (vec[i] == vec[j]) {
                 vec.erase(vec.begin() + j);
                 --j;
             }
 }
 
-std::vector<NOTE> parseMidiFile(const std::string& filename)
-{
+struct AppState {
     std::vector<NOTE> notes;
-    smf::MidiFile midifile;
-    midifile.read(filename);
-    midifile.doTimeAnalysis();
-    midifile.linkNotePairs();
-    for (int track = 0; track < midifile.getTrackCount(); track++)
-        for (int event = 0; event < midifile.getEventCount(track); event++)
-            if (midifile.getEvent(track, event).isNoteOn())
-            {
-                NOTE note;
-                note.pitch = midifile.getEvent(track, event)[1];
-                note.time = midifile[track][event].seconds;
-                note.type = NOTEType::NOTE_ON;
-                addNote(notes, note);
-            }
-            else if (midifile.getEvent(track, event).isNoteOff())
-            {
-                NOTE note;
-                note.pitch = midifile.getEvent(track, event)[1];
-                note.time = midifile[track][event].seconds;
-                note.type = NOTEType::NOTE_OFF;
-                addNote(notes, note);
-            }
-    removeDuplicates(notes);
-    return notes;
-}
-
-std::vector<NOTE> parsePlayMidiFile(const std::string& filename)
-{
-    std::vector<NOTE> notes;
-    smf::MidiFile midifile;
-    midifile.read(filename);
-    midifile.doTimeAnalysis();
-    midifile.linkNotePairs();
-    for (int track = 0; track < midifile.getTrackCount(); track++)
-        for (int event = 0; event < midifile.getEventCount(track); event++)
-            if (midifile.getEvent(track, event).isNoteOn())
-            {
-                NOTE note;
-                note.pitch = pitchCorrection(midifile.getEvent(track, event)[1] - 12);
-                note.time = midifile[track][event].seconds;
-                note.type = NOTEType::NOTE_ON;
-                note.color = track * 30;
-                addNote(notes, note);
-            }
-            else if (midifile.getEvent(track, event).isNoteOff())
-            {
-                NOTE note;
-                note.pitch = pitchCorrection(midifile.getEvent(track, event)[1] - 12);
-                note.time = midifile[track][event].seconds;
-                note.type = NOTEType::NOTE_OFF;
-                note.color = track * 30;
-                addNote(notes, note);
-            }
-    return notes;
-}
-
-int getNotesStartIndex(std::vector<NOTE> notes, float ts)
-{
-    for (int i = 0; i < notes.size(); i++)
-        if (notes[i].time >= ts)
-            return i;
-    return -1;
-}
-int getNotesEndIndex(std::vector<NOTE> notes, float te)
-{
-    for (int i = notes.size() - 1; i >= 0; i--)
-        if (notes[i].time <= te)
-            return i;
-    return -1;
-}
-
-std::vector<NOTEL> linkNotes(std::vector<NOTE> notes, float ts = -1, float te = -1)
-{
-    float noteUD[36];
-    for (int index = 0; index < 36; index++)
-        noteUD[index] = -1;
     std::vector<NOTEL> notel;
-    int rangeS = ts == -1 || te == -1 ? 0 : getNotesStartIndex(notes, ts - 2);
-    int rangeE = ts == -1 || te == -1 ? notes.size() : getNotesEndIndex(notes, te + 2);
-    for (int i = rangeS; i < rangeE; i++)
-    {
-        if (notes[i].type == NOTEType::NOTE_ON)
-        {
-            if (noteUD[pitchCorrection(notes[i].pitch) - 36] == -1)
-                noteUD[pitchCorrection(notes[i].pitch) - 36] = notes[i].time;
-            else
-            {
-                NOTEL note;
-                note.pitch = notes[i].pitch;
-                note.stime = noteUD[pitchCorrection(notes[i].pitch) - 36];
-                note.etime = notes[i].time;
-                note.color = notes[i].color;
-                notel.push_back(note);
-                noteUD[pitchCorrection(notes[i].pitch) - 36] = notes[i].time;
+    float totalTime = 0.0f;
+
+    HWND targetWindow = NULL;
+    wchar_t targetWindowName[256] = {};
+
+    wchar_t currentFilePath[1024] = {};
+    bool hasFile = false;
+
+    bool isPlaying = false;
+    bool isPaused = false;
+    int noteIndex = 0;
+    long long elapsedMs = 0;
+    long long startTick = 0;
+    long long pauseElapsed = 0;
+
+    int downKey[KEY_COUNT] = {};
+    int KeyColor[KEY_COUNT] = {};
+
+    int oldMouseX = 0;
+    bool seeking = false;
+};
+
+static AppState g_state;
+static HWND g_hwndMain = NULL;
+static bool g_selectActive = false;
+static HWND g_selectedHwnd = NULL;
+static bool g_f10WasDown = false;
+static bool g_f11WasDown = false;
+
+static LRESULT CALLBACK SelectMouseProc(int nCode, WPARAM wParam, LPARAM lParam) {
+    if (nCode >= 0 && g_selectActive &&
+        (wParam == WM_LBUTTONDOWN || wParam == WM_RBUTTONDOWN)) {
+        MSLLHOOKSTRUCT* hs = (MSLLHOOKSTRUCT*)lParam;
+        HWND root = GetAncestor(WindowFromPoint(hs->pt), GA_ROOT);
+        if (root && root != g_hwndMain) {
+            wchar_t cls[256] = {}, myCls[256] = {};
+            GetClassNameW(root, cls, 256);
+            GetClassNameW(g_hwndMain, myCls, 256);
+            if (wcscmp(cls, myCls) != 0) {
+                g_selectedHwnd = root;
+                g_selectActive = false;
+                PostMessage(g_hwndMain, WM_NULL, 0, 0);
             }
         }
-        else if (notes[i].type == NOTEType::NOTE_OFF && noteUD[pitchCorrection(notes[i].pitch) - 36] != -1)
-        {
-            NOTEL note;
-            note.pitch = notes[i].pitch;
-            note.stime = noteUD[pitchCorrection(notes[i].pitch) - 36];
-            note.etime = notes[i].time;
-            note.color = notes[i].color;
-            notel.push_back(note);
-            noteUD[pitchCorrection(notes[i].pitch) - 36] = -1;
+    }
+    return CallNextHookEx(NULL, nCode, wParam, lParam);
+}
+
+static std::string wideToUtf8(const wchar_t* wstr) {
+    int len = WideCharToMultiByte(CP_UTF8, 0, wstr, -1, NULL, 0, NULL, NULL);
+    if (len <= 0) return {};
+    std::string result(len - 1, '\0');
+    WideCharToMultiByte(CP_UTF8, 0, wstr, -1, &result[0], len, NULL, NULL);
+    return result;
+}
+
+static std::wstring utf8ToWide(const char* str) {
+    int len = MultiByteToWideChar(CP_UTF8, 0, str, -1, NULL, 0);
+    if (len <= 0) return {};
+    std::wstring result(len - 1, L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, str, -1, &result[0], len);
+    return result;
+}
+
+static std::wstring getWindowText(HWND hWnd) {
+    if (!hWnd || !IsWindow(hWnd)) return {};
+    int len = GetWindowTextLengthW(hWnd);
+    if (len <= 0) return {};
+    std::wstring title(len + 1, L'\0');
+    GetWindowTextW(hWnd, &title[0], len + 1);
+    title.resize(len);
+    return title;
+}
+
+static std::wstring getWindowClass(HWND hWnd) {
+    wchar_t buf[256] = {};
+    GetClassNameW(hWnd, buf, 256);
+    return buf;
+}
+
+static int pitchToKey(int pitch) {
+    if (pitch < BASE_PITCH || pitch > 71) return 0;
+    return keyList[pitch - BASE_PITCH];
+}
+
+static void sendKeyDown(int key) {
+    if (g_state.targetWindow) {
+        PostMessage(g_state.targetWindow, WM_KEYUP, key, 0);
+        PostMessage(g_state.targetWindow, WM_KEYDOWN, key, 0);
+    }
+}
+
+static void sendKeyUp(int key) {
+    if (g_state.targetWindow) {
+        PostMessage(g_state.targetWindow, WM_KEYUP, key, 0);
+    }
+}
+
+static void releaseAllKeys() {
+    for (int i = 0; i < KEY_COUNT; i++) {
+        sendKeyUp(pitchToKey(i + BASE_PITCH));
+        g_state.downKey[i] = 0;
+        g_state.KeyColor[i] = 0;
+    }
+}
+
+static std::vector<NOTE> parsePlayMidiFile(const wchar_t* filename) {
+    std::vector<NOTE> notes;
+    smf::MidiFile midifile;
+    {
+        std::ifstream input(filename, std::ios::binary);
+        if (!input.is_open()) return notes;
+        midifile.read(input);
+    }
+    midifile.doTimeAnalysis();
+    midifile.linkNotePairs();
+    for (int track = 0; track < midifile.getTrackCount(); track++) {
+        for (int event = 0; event < midifile.getEventCount(track); event++) {
+            auto& ev = midifile.getEvent(track, event);
+            if (ev.isNoteOn()) {
+                NOTE note;
+                note.pitch = pitchCorrection(ev[1] - 12);
+                note.time = (float)midifile[track][event].seconds;
+                note.type = NOTEType::NOTE_ON;
+                note.color = track * 30;
+                addNote(notes, note);
+            } else if (ev.isNoteOff()) {
+                NOTE note;
+                note.pitch = pitchCorrection(ev[1] - 12);
+                note.time = (float)midifile[track][event].seconds;
+                note.type = NOTEType::NOTE_OFF;
+                note.color = track * 30;
+                addNote(notes, note);
+            }
+        }
+    }
+    return notes;
+}
+
+static std::vector<NOTEL> linkNotes(const std::vector<NOTE>& notes, float ts = -1, float te = -1) {
+    float noteUD[KEY_COUNT];
+    for (auto& v : noteUD) v = -1.0f;
+
+    std::vector<NOTEL> notel;
+    size_t rangeS = 0;
+    size_t rangeE = notes.size();
+    if (ts >= 0 && te >= 0) {
+        for (size_t i = 0; i < notes.size(); i++)
+            if (notes[i].time >= ts - 2) { rangeS = i; break; }
+        for (size_t i = notes.size(); i-- > 0; )
+            if (notes[i].time <= te + 2) { rangeE = i + 1; break; }
+    }
+
+    for (size_t i = rangeS; i < rangeE; i++) {
+        const auto& n = notes[i];
+        int idx = pitchCorrection(n.pitch) - BASE_PITCH;
+        if (idx < 0 || idx >= KEY_COUNT) continue;
+        if (n.type == NOTEType::NOTE_ON) {
+            if (noteUD[idx] < 0) {
+                noteUD[idx] = n.time;
+            } else {
+                notel.emplace_back(n.pitch, noteUD[idx], n.time, n.color);
+                noteUD[idx] = n.time;
+            }
+        } else if (n.type == NOTEType::NOTE_OFF && noteUD[idx] >= 0) {
+            notel.emplace_back(n.pitch, noteUD[idx], n.time, n.color);
+            noteUD[idx] = -1.0f;
         }
     }
     return notel;
 }
 
-std::vector<NOTE> timeNotes(std::vector<NOTEL> notel)
-{
-    std::vector<NOTE> notes;
-    for (int i = 0; i < notel.size(); i++)
-    {
-        NOTE note1;
-        NOTE note2;
-        note1.pitch = notel[i].pitch;
-        note1.time = notel[i].stime;
-        note1.type = NOTEType::NOTE_ON;
-        note2.pitch = notel[i].pitch;
-        note2.time = notel[i].etime;
-        note2.type = NOTEType::NOTE_OFF;
-        addNote(notes, note1);
-        addNote(notes, note2);
-    }
-    return notes;
+static bool loadMidiFile(const wchar_t* path) {
+    g_state.notes = parsePlayMidiFile(path);
+    if (g_state.notes.empty()) return false;
+    g_state.notel = linkNotes(g_state.notes);
+    g_state.totalTime = g_state.notes.back().time;
+    g_state.hasFile = true;
+    wcscpy_s(g_state.currentFilePath, path);
+    g_state.isPlaying = false;
+    g_state.isPaused = false;
+    g_state.noteIndex = 0;
+    g_state.elapsedMs = 0;
+    return true;
 }
 
-int pitchToKey(int pitch)
-{
-    return keyList[pitch - 36];
+static void startPlayback() {
+    if (!g_state.hasFile || !g_state.targetWindow || !g_hwndMain) return;
+    releaseAllKeys();
+    g_state.noteIndex = 0;
+    g_state.elapsedMs = 0;
+    g_state.isPlaying = true;
+    g_state.isPaused = false;
+    g_state.startTick = GetTickCount64();
+    timeBeginPeriod(1);
+    SetTimer(g_hwndMain, TIMER_PLAYBACK, 10, NULL);
 }
 
-std::pair<int, int> getNoteTime(std::vector<NOTE> notes, float ts, float te)
-{
-    int s, e;
-    for (int i = 0; i < notes.size(); i++)
-        if (notes[i].time >= ts)
-        {
-            s = i;
-            break;
-        }
-    for (int i = notes.size() - 1; i >= 0; i--)
-        if (notes[i].time <= te)
-        {
-            e = i;
-            break;
-        }
-    return std::make_pair(s, e);
+static void stopPlayback(HWND hwnd) {
+    KillTimer(hwnd, TIMER_PLAYBACK);
+    g_state.isPlaying = false;
+    g_state.isPaused = false;
+    g_state.noteIndex = 0;
+    g_state.elapsedMs = 0;
+    releaseAllKeys();
+    timeEndPeriod(1);
+    InvalidateRect(hwnd, NULL, TRUE);
 }
 
-std::vector<NOTE> getVectorRange(const std::vector<NOTE>& notes, float s, float e)
-{
-    int si = 0, ei = 0;
-    for (int i = 0; i < notes.size(); i++)
-    {
-        if (notes[i].time >= s)
-        {
-            si = i;
-            break;
-        }
-    }
-    for (int i = notes.size() - 1; i >= 0; i--)
-    {
-        if (notes[i].time <= e)
-        {
-            ei = i;
-            break;
-        }
-    }
-    return std::vector<NOTE>(notes.begin() + si, notes.begin() + ei + 1);
-}
-
-int getScreenX(int p)
-{
-    return (p - 36) * 10;
-}
-
-int getScreenY(float t, float mt)
-{
-    return (200 - t * 100 + mt * 100) > 200 ? 200 : (200 - t * 100 + mt * 100);
-}
-
-int _getScreenY(float t, float mt)
-{
-    return (200 - t * 100 + mt * 100);
-}
-
-bool whiteKey[12] = { 1, 0, 1, 0, 1, 1, 0, 1, 0, 1, 0, 1 };
-int downKey[36] = { 0 };
-int KeyColor[36] = { 0 };
-int whiteX[12] = { 0, -1, 15, -1, 35, 50, -1, 65, -1, 85, -1, 105 };
-int whiteW[12] = { 15, -1, 20, -1, 15, 15, -1, 20, -1, 20, -1, 15 };
-
-void UpKeys()
-{
-    for (int i = 0; i < 36; i++)
-    {
-        sendKeyMessageUp(pitchToKey(i + 36));
-        downKey[i] = 0;
-        KeyColor[i] = 0;
+static void pausePlayback(HWND hwnd) {
+    if (!g_state.isPlaying) return;
+    if (!g_state.isPaused) {
+        g_state.isPaused = true;
+        g_state.pauseElapsed = g_state.elapsedMs;
+        KillTimer(hwnd, TIMER_PLAYBACK);
+    } else {
+        g_state.isPaused = false;
+        g_state.startTick = GetTickCount64() - g_state.pauseElapsed;
+        g_state.elapsedMs = g_state.pauseElapsed;
+        SetTimer(hwnd, TIMER_PLAYBACK, 10, NULL);
     }
 }
 
-int getKeyX(int w, int k)
-{
-    return whiteX[k % 12] + w * 120;
+static bool isBlackKey(int pitch) {
+    int n = pitch % 12;
+    return n == 1 || n == 3 || n == 6 || n == 8 || n == 10;
 }
 
-int getKeyW(int k)
-{
-    return whiteW[k % 12];
+static int getKeyX(int pitch, int keyboardX, int keyboardW) {
+    int oct = (pitch - BASE_PITCH) / 12;
+    int k = (pitch - BASE_PITCH) % 12;
+    float octW = (float)keyboardW / 3.0f;
+    float whiteW = octW / 7.0f;
+
+    if (isBlackKey(pitch)) {
+        float blackW = whiteW * 0.6f;
+        static const float blackCenters[] = { 1.0f, 2.0f, 4.0f, 5.0f, 6.0f };
+        static const int bmap[] = { -1, 0, -1, 1, -1, -1, 2, -1, 3, -1, 4, -1 };
+        int bi = bmap[k];
+        float cx = (float)keyboardX + oct * octW + blackCenters[bi] * whiteW;
+        return (int)(cx - blackW / 2);
+    } else {
+        static const int wmap[] = { 0, -1, 1, -1, 2, 3, -1, 4, -1, 5, -1, 6 };
+        int wi = wmap[k];
+        return (int)((float)keyboardX + oct * octW + wi * whiteW);
+    }
 }
 
-void drawKeyboard()
-{
-    for (int w = 0; w < 3; w++)
-        for (int k = 0; k < 12; k++)
-        {
-            float s = whiteKey[k % 12] ? 0.5 : 0.25;
-            COLORREF color = HSLtoRGB(KeyColor[k + w * 12], 0.5, s);
-            if (whiteKey[k % 12] && downKey[k + w * 12] != 0)
-                setfillcolor(color);
-            else if (whiteKey[k % 12])
-                setfillcolor(0xFFFFFF);
-            else if (downKey[k + w * 12] != 0)
-                setfillcolor(color);
-            else
-                setfillcolor(0x000000);
-            fillrectangle(w * 120 + k * 10, 200, w * 120 + k * 10 + 10, 235);
-            setlinecolor(0x000000);
-            line(w * 120 + k * 10, 200, w * 120 + k * 10, 235);
-            line(w * 120 + k * 10 + 10, 200, w * 120 + k * 10 + 10, 235);
-            line(w * 120 + k * 10, 200, w * 120 + k * 10 + 10, 200);
-            line(w * 120 + k * 10, 235, w * 120 + k * 10 + 10, 235);
+static int getKeyWidth(int pitch, int keyboardW) {
+    float octW = (float)keyboardW / 3.0f;
+    float whiteW = octW / 7.0f;
+    if (isBlackKey(pitch)) return (int)(whiteW * 0.6f);
+    return (int)whiteW;
+}
 
-            if (whiteKey[k % 12])
-            {
-                if (downKey[k + w * 12] != 0)
-                    setfillcolor(color);
-                else
-                    setfillcolor(0xFFFFFF);
-                solidrectangle(getKeyX(w, k), 235, getKeyX(w, k) + getKeyW(k), 270);
-                setlinecolor(0x000000);
-                line(getKeyX(w, k), 235, getKeyX(w, k), 270);
-                line(getKeyX(w, k) + getKeyW(k), 235, getKeyX(w, k) + getKeyW(k), 270);
+struct ThemeColors {
+    COLORREF bg = RGB(32, 32, 32);
+    COLORREF bgLight = RGB(44, 44, 44);
+    COLORREF bgLighter = RGB(56, 56, 56);
+    COLORREF text = RGB(220, 220, 220);
+    COLORREF textDim = RGB(140, 140, 140);
+    COLORREF accent = RGB(0, 120, 212);
+    COLORREF accentLight = RGB(0, 150, 255);
+    COLORREF border = RGB(60, 60, 60);
+    COLORREF whiteKey = RGB(240, 240, 240);
+    COLORREF blackKey = RGB(30, 30, 30);
+    COLORREF playhead = RGB(255, 80, 80);
+    COLORREF progressBg = RGB(60, 60, 60);
+    COLORREF progressFg = RGB(0, 150, 255);
+    COLORREF timelineBg = RGB(50, 50, 50);
+};
+
+static ThemeColors g_clr;
+
+static COLORREF hslToRgb(float h, float s, float l) {
+    float c = (1.0f - fabsf(2.0f * l - 1.0f)) * s;
+    float x = c * (1.0f - fabsf(fmodf(h / 60.0f, 2) - 1.0f));
+    float m = l - c / 2.0f;
+    float r, g, b;
+    if (h < 60) { r = c; g = x; b = 0; }
+    else if (h < 120) { r = x; g = c; b = 0; }
+    else if (h < 180) { r = 0; g = c; b = x; }
+    else if (h < 240) { r = 0; g = x; b = c; }
+    else if (h < 300) { r = x; g = 0; b = c; }
+    else { r = c; g = 0; b = x; }
+    return RGB((int)((r + m) * 255), (int)((g + m) * 255), (int)((b + m) * 255));
+}
+
+struct ButtonTheme {
+    COLORREF bg = RGB(56, 56, 56);
+    COLORREF bgHover = RGB(70, 70, 70);
+    COLORREF bgPressed = RGB(40, 40, 40);
+    COLORREF text = RGB(220, 220, 220);
+    COLORREF accent = RGB(0, 120, 212);
+    COLORREF accentHover = RGB(0, 140, 255);
+    COLORREF border = RGB(80, 80, 80);
+};
+
+static void drawButton(HDC hdc, int x, int y, int w, int h, const wchar_t* text,
+                       bool hover, bool pressed, const ButtonTheme& theme = ButtonTheme()) {
+    COLORREF bg = pressed ? theme.bgPressed : (hover ? theme.bgHover : theme.bg);
+    HBRUSH brush = CreateSolidBrush(bg);
+    HPEN pen = CreatePen(PS_SOLID, 1, theme.border);
+    auto oldBrush = SelectObject(hdc, brush);
+    auto oldPen = SelectObject(hdc, pen);
+    RoundRect(hdc, x, y, x + w, y + h, 4, 4);
+    SelectObject(hdc, oldBrush);
+    SelectObject(hdc, oldPen);
+    DeleteObject(brush);
+    DeleteObject(pen);
+
+    SetBkMode(hdc, TRANSPARENT);
+    SetTextColor(hdc, theme.text);
+    HFONT hFont = CreateFontW(18, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+                             DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                             CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Microsoft YaHei");
+    auto oldFont = SelectObject(hdc, hFont);
+    RECT tr = { x, y, x + w, y + h };
+    DrawTextW(hdc, text, -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    SelectObject(hdc, oldFont);
+    DeleteObject(hFont);
+}
+
+static void drawPlayhead(HDC hdc, int x, int y, int h, bool hover, bool pressed) {
+    const int size = 12;
+    int cx = x - size / 2;
+    int cy = y + (h - size) / 2;
+    COLORREF c = pressed ? g_clr.accent : (hover ? g_clr.accentLight : g_clr.playhead);
+    HBRUSH brush = CreateSolidBrush(c);
+    HPEN pen = CreatePen(PS_SOLID, 1, c);
+    auto oldBrush = SelectObject(hdc, brush);
+    auto oldPen = SelectObject(hdc, pen);
+    Ellipse(hdc, cx, cy, cx + size, cy + size);
+    SelectObject(hdc, oldBrush);
+    SelectObject(hdc, oldPen);
+    DeleteObject(brush);
+    DeleteObject(pen);
+}
+
+static RECT g_btnPlayRect = {};
+static bool g_hoverPlay = false;
+static bool g_pressedPlay = false;
+
+static RECT g_btnStopRect = {};
+static bool g_hoverStop = false;
+static bool g_pressedStop = false;
+
+static RECT g_btnOpenRect = {};
+static bool g_hoverOpen = false;
+static bool g_pressedOpen = false;
+
+static RECT g_btnSelWinRect = {};
+static bool g_hoverSelWin = false;
+static bool g_pressedSelWin = false;
+
+static RECT g_timelineRect = {};
+static bool g_hoverTimeline = false;
+static bool g_draggingTimeline = false;
+
+static void drawPianoRoll(HDC hdc, int x, int y, int w, int h, long long elapsedMs) {
+    HBRUSH bgBrush = CreateSolidBrush(g_clr.bg);
+    HPEN nullPen = CreatePen(PS_NULL, 0, 0);
+    auto oldBrush = SelectObject(hdc, bgBrush);
+    auto oldPen = SelectObject(hdc, nullPen);
+    Rectangle(hdc, x, y, x + w, y + h);
+    SelectObject(hdc, oldBrush);
+    SelectObject(hdc, oldPen);
+    DeleteObject(bgBrush);
+    DeleteObject(nullPen);
+
+    if (!g_state.hasFile || g_state.notel.empty()) {
+        SetBkMode(hdc, TRANSPARENT);
+        SetTextColor(hdc, g_clr.textDim);
+        HFONT hFont = CreateFontW(18, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+                                 DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                                 CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Microsoft YaHei");
+        auto oldFont = SelectObject(hdc, hFont);
+        const wchar_t* msg = g_state.hasFile ? L"没有找到音符" : L"请打开一个 MIDI 文件";
+        RECT tr = { x, y, x + w, y + h };
+        DrawTextW(hdc, msg, -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        SelectObject(hdc, oldFont);
+        DeleteObject(hFont);
+        return;
+    }
+
+    float currentTime = elapsedMs / 1000.0f;
+    float viewDuration = 4.0f;
+    float pixelPerSec = (float)h / viewDuration;
+
+    int baseY = y + h;
+
+    for (const auto& nl : g_state.notel) {
+        int idx = pitchCorrection(nl.pitch) - BASE_PITCH;
+        if (idx < 0 || idx >= KEY_COUNT) continue;
+
+        float noteStart = nl.stime - currentTime;
+        float noteEnd = nl.etime - currentTime;
+
+        if (noteEnd < 0 || noteStart > viewDuration) continue;
+
+        int nx = getKeyX(nl.pitch, x, w);
+        int nw = getKeyWidth(nl.pitch, w);
+        int ny = baseY - (int)(noteEnd * pixelPerSec);
+        int noteBottom = baseY - (int)(noteStart * pixelPerSec);
+        if (noteBottom > baseY) noteBottom = baseY;
+        int nh = noteBottom - ny;
+        if (nh < 1) nh = 1;
+
+        COLORREF nc = hslToRgb((float)(nl.color % 360), 0.6f, 0.5f);
+        bool isDown = g_state.downKey[idx] > 0;
+        if (isDown) nc = hslToRgb((float)(nl.color % 360), 0.8f, 0.7f);
+
+        HBRUSH nBrush = CreateSolidBrush(nc);
+        HPEN nPen = CreatePen(PS_SOLID, 1, RGB(0, 0, 0));
+        oldBrush = SelectObject(hdc, nBrush);
+        oldPen = SelectObject(hdc, nPen);
+        Rectangle(hdc, nx, ny, nx + nw, ny + nh);
+        SelectObject(hdc, oldBrush);
+        SelectObject(hdc, oldPen);
+        DeleteObject(nBrush);
+        DeleteObject(nPen);
+    }
+
+    if (currentTime >= 0) {
+        HPEN playPen = CreatePen(PS_SOLID, 2, g_clr.playhead);
+        oldPen = SelectObject(hdc, playPen);
+        int playY = baseY - (int)(0 * pixelPerSec);
+        MoveToEx(hdc, x, playY, NULL);
+        LineTo(hdc, x + w, playY);
+        SelectObject(hdc, oldPen);
+        DeleteObject(playPen);
+    }
+}
+
+static void drawKeyboard(HDC hdc, int x, int y, int w, int h) {
+    HBRUSH nullBrush = CreateSolidBrush(RGB(20, 20, 20));
+    HPEN nullPen = CreatePen(PS_NULL, 0, 0);
+    auto oldBrush = SelectObject(hdc, nullBrush);
+    auto oldPen = SelectObject(hdc, nullPen);
+    Rectangle(hdc, x, y, x + w, y + h);
+    SelectObject(hdc, oldBrush);
+    SelectObject(hdc, oldPen);
+    DeleteObject(nullBrush);
+    DeleteObject(nullPen);
+
+    int octW = w / 3;
+    int totalOctW = octW * 3;
+    int offsetX = x + (w - totalOctW) / 2;
+    float whiteW = (float)octW / 7.0f;
+    float blackW = whiteW * 0.6f;
+    int blackH = h * 3 / 5;
+
+    HPEN whitePen = CreatePen(PS_SOLID, 1, RGB(100, 100, 100));
+    static const int whitePitches[] = { 0, 2, 4, 5, 7, 9, 11 };
+    for (int oct = 0; oct < 3; oct++) {
+        for (int wi = 0; wi < 7; wi++) {
+            int pitch = BASE_PITCH + oct * 12 + whitePitches[wi];
+            int idx = pitch - BASE_PITCH;
+            int kx = (int)(offsetX + oct * octW + wi * whiteW);
+            int kw = (int)whiteW;
+
+            bool pressed = g_state.downKey[idx] > 0;
+            COLORREF c = pressed ? hslToRgb((float)(g_state.KeyColor[idx] % 360), 0.5f, 0.7f) : g_clr.whiteKey;
+            HBRUSH br = CreateSolidBrush(c);
+            SelectObject(hdc, br);
+            SelectObject(hdc, whitePen);
+            Rectangle(hdc, kx, y, kx + kw, y + h);
+            SelectObject(hdc, oldBrush);
+            DeleteObject(br);
+        }
+    }
+
+    HPEN blackPen = CreatePen(PS_SOLID, 1, RGB(40, 40, 40));
+    static const int blackPitches[] = { 1, 3, 6, 8, 10 };
+    static const float blackCenters[] = { 1.0f, 2.0f, 4.0f, 5.0f, 6.0f };
+    for (int oct = 0; oct < 3; oct++) {
+        for (int bi = 0; bi < 5; bi++) {
+            int pitch = BASE_PITCH + oct * 12 + blackPitches[bi];
+            int idx = pitch - BASE_PITCH;
+            float cx = (float)(offsetX + oct * octW) + blackCenters[bi] * whiteW;
+            int kx = (int)(cx - blackW / 2);
+            int kw = (int)blackW;
+
+            bool pressed = g_state.downKey[idx] > 0;
+            COLORREF c = pressed ? hslToRgb((float)(g_state.KeyColor[idx] % 360), 0.5f, 0.6f) : g_clr.blackKey;
+            HBRUSH br = CreateSolidBrush(c);
+            SelectObject(hdc, br);
+            SelectObject(hdc, blackPen);
+            Rectangle(hdc, kx, y, kx + kw, y + blackH);
+            SelectObject(hdc, oldBrush);
+            DeleteObject(br);
+        }
+    }
+
+    DeleteObject(whitePen);
+    DeleteObject(blackPen);
+}
+
+static void drawTimeline(HDC hdc, int x, int y, int w, int h) {
+    HBRUSH bgBrush = CreateSolidBrush(g_clr.timelineBg);
+    HPEN nullPen = CreatePen(PS_NULL, 0, 0);
+    auto oldBrush = SelectObject(hdc, bgBrush);
+    auto oldPen = SelectObject(hdc, nullPen);
+    RoundRect(hdc, x, y, x + w, y + h, 3, 3);
+    SelectObject(hdc, oldBrush);
+    SelectObject(hdc, oldPen);
+    DeleteObject(bgBrush);
+    DeleteObject(nullPen);
+
+    if (!g_state.hasFile || g_state.totalTime <= 0) {
+        SetBkMode(hdc, TRANSPARENT);
+        SetTextColor(hdc, g_clr.textDim);
+        HFONT hFont = CreateFontW(14, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+                                 DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                                 CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Microsoft YaHei");
+        auto oldFont = SelectObject(hdc, hFont);
+        RECT tr = { x, y, x + w, y + h };
+        DrawTextW(hdc, L"未加载文件", -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        SelectObject(hdc, oldFont);
+        DeleteObject(hFont);
+        return;
+    }
+
+    float progress = (float)g_state.elapsedMs / 1000.0f / g_state.totalTime;
+    if (progress > 1.0f) progress = 1.0f;
+    if (progress < 0.0f) progress = 0.0f;
+
+    int progW = (int)((w - 4) * progress);
+    if (progW > 0) {
+        HBRUSH progBrush = CreateSolidBrush(g_clr.progressFg);
+        SelectObject(hdc, progBrush);
+        RoundRect(hdc, x + 2, y + 2, x + 2 + progW, y + h - 2, 2, 2);
+        SelectObject(hdc, oldBrush);
+        DeleteObject(progBrush);
+    }
+
+    wchar_t timeText[64];
+    int curSec = (int)(g_state.elapsedMs / 1000);
+    int totSec = (int)g_state.totalTime;
+    swprintf_s(timeText, L"%02d:%02d / %02d:%02d  %d%%",
+               curSec / 60, curSec % 60, totSec / 60, totSec % 60,
+               (int)(progress * 100));
+
+    SetBkMode(hdc, TRANSPARENT);
+    SetTextColor(hdc, g_clr.text);
+        HFONT hFont = CreateFontW(15, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+                                 DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                                 CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Microsoft YaHei");
+        auto oldFont = SelectObject(hdc, hFont);
+        RECT tr = { x + 8, y, x + w - 8, y + h };
+        DrawTextW(hdc, timeText, -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    SelectObject(hdc, oldFont);
+    DeleteObject(hFont);
+}
+
+static void updatePlayButtonText(HWND hwnd) {
+    HWND btn = GetDlgItem(hwnd, BTN_PLAY);
+    if (btn) {
+        if (g_state.isPaused) {
+            SetWindowTextW(btn, L"继续");
+        } else if (g_state.isPlaying) {
+            SetWindowTextW(btn, L"暂停");
+        } else {
+            SetWindowTextW(btn, L"开始");
+        }
+    }
+    InvalidateRect(hwnd, &g_btnPlayRect, TRUE);
+}
+
+static void updateStatusText(HWND hwnd) {
+    HWND st = GetDlgItem(hwnd, STATIC_STATUS);
+    if (!st) return;
+    wchar_t buf[512];
+    if (g_state.targetWindow) {
+        swprintf_s(buf, L"目标: %s | 文件: %s | %d 个音符",
+                   g_state.targetWindowName,
+                   g_state.hasFile ? wcsrchr(g_state.currentFilePath, L'\\') + 1 : L"(无)",
+                   (int)g_state.notel.size());
+    } else {
+        swprintf_s(buf, L"目标: (无) | 文件: %s | %d 个音符",
+                   g_state.hasFile ? wcsrchr(g_state.currentFilePath, L'\\') + 1 : L"(无)",
+                   (int)g_state.notel.size());
+    }
+    SetWindowTextW(st, buf);
+}
+
+static LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
+    switch (uMsg) {
+    case WM_CREATE: {
+        INITCOMMONCONTROLSEX icex = { sizeof(INITCOMMONCONTROLSEX), ICC_STANDARD_CLASSES };
+        InitCommonControlsEx(&icex);
+
+        SetTimer(hwnd, TIMER_POLL, 50, NULL);
+
+        HWND btnOpen = CreateWindowW(L"BUTTON", L"打开 MIDI",
+            WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+            10, 10, 100, 32, hwnd, (HMENU)(INT_PTR)BTN_OPEN, GetModuleHandle(NULL), NULL);
+
+        HWND btnPlay = CreateWindowW(L"BUTTON", L"开始",
+            WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+            120, 10, 90, 32, hwnd, (HMENU)(INT_PTR)BTN_PLAY, GetModuleHandle(NULL), NULL);
+
+        HWND btnStop = CreateWindowW(L"BUTTON", L"停止",
+            WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+            220, 10, 90, 32, hwnd, (HMENU)(INT_PTR)BTN_STOP, GetModuleHandle(NULL), NULL);
+
+        HWND btnSelWin = CreateWindowW(L"BUTTON", L"选择窗口",
+            WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+            320, 10, 120, 32, hwnd, (HMENU)(INT_PTR)BTN_SELECT_WIN, GetModuleHandle(NULL), NULL);
+
+        HWND staticWin = CreateWindowW(L"STATIC", L"窗口: (无)",
+            WS_CHILD | WS_VISIBLE | SS_LEFT,
+            450, 14, 400, 24, hwnd, (HMENU)(INT_PTR)STATIC_WIN, GetModuleHandle(NULL), NULL);
+
+        HFONT hFont = CreateFontW(18, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+            DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+            CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Microsoft YaHei");
+        SendMessage(btnOpen, WM_SETFONT, (WPARAM)hFont, TRUE);
+        SendMessage(btnPlay, WM_SETFONT, (WPARAM)hFont, TRUE);
+        SendMessage(btnStop, WM_SETFONT, (WPARAM)hFont, TRUE);
+        SendMessage(btnSelWin, WM_SETFONT, (WPARAM)hFont, TRUE);
+        SendMessage(staticWin, WM_SETFONT, (WPARAM)hFont, TRUE);
+
+        BOOL darkMode = TRUE;
+        DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &darkMode, sizeof(darkMode));
+        DWM_WINDOW_CORNER_PREFERENCE corner = DWMWCP_ROUND;
+        DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &corner, sizeof(corner));
+
+        return 0;
+    }
+
+    case WM_SIZE: {
+        int cw = LOWORD(lParam);
+        int ch = HIWORD(lParam);
+
+        int toolbarH = 50;
+        int keyboardH = 150;
+        int timelineH = 36;
+        int statusH = 22;
+        int rollH = ch - toolbarH - keyboardH - timelineH - statusH - 13;
+        if (rollH < 50) rollH = 50;
+
+        int keyboardY = toolbarH + 4 + rollH + 3;
+        int timelineY = keyboardY + keyboardH + 3;
+
+        g_timelineRect = { 10, timelineY, cw - 20, timelineH };
+
+        HWND staticStatus = GetDlgItem(hwnd, STATIC_WIN);
+        if (staticStatus) {
+            SetWindowPos(staticStatus, NULL, 480, 14, cw - 490, 24, SWP_NOZORDER);
+        }
+        return 0;
+    }
+
+    case WM_COMMAND: {
+        int id = LOWORD(wParam);
+        switch (id) {
+        case BTN_OPEN: {
+            // Stop timer BEFORE opening file dialog to prevent
+            // the dialog's modal loop from dispatching WM_TIMER
+            KillTimer(hwnd, TIMER_PLAYBACK);
+            timeEndPeriod(1);
+
+            wchar_t path[1024] = {};
+            OPENFILENAMEW ofn = {};
+            ofn.lStructSize = sizeof(ofn);
+            ofn.hwndOwner = hwnd;
+            ofn.lpstrFilter = L"MIDI Files (*.mid)\0*.mid\0All Files (*.*)\0*.*\0";
+            ofn.lpstrFile = path;
+            ofn.nMaxFile = 1024;
+            ofn.Flags = OFN_FILEMUSTEXIST | OFN_HIDEREADONLY | OFN_PATHMUSTEXIST;
+            if (GetOpenFileNameW(&ofn)) {
+                releaseAllKeys();
+                g_state.isPlaying = false;
+                g_state.isPaused = false;
+                g_state.noteIndex = 0;
+                g_state.elapsedMs = 0;
+                if (loadMidiFile(path)) {
+                    updatePlayButtonText(hwnd);
+                    updateStatusText(hwnd);
+                    InvalidateRect(hwnd, NULL, TRUE);
+                } else {
+                    MessageBoxW(hwnd, L"无法加载 MIDI 文件，文件可能为空或已损坏。",
+                                L"错误", MB_ICONERROR);
+                }
             }
+            return 0;
         }
-}
 
-void drawNotes(std::vector<NOTEL> notel, std::chrono::milliseconds duration)
-{
-    int i;
-    for (i = 0; i < notel.size(); i++)
-    {
-        if (getScreenY(notel[i].etime, duration.count() / 1000.0f) < 200)
-            break;
+        case BTN_PLAY: {
+            if (!g_state.hasFile) {
+                MessageBoxW(hwnd, L"请先打开一个 MIDI 文件。", L"提示", MB_OK);
+                return 0;
+            }
+            if (!g_state.targetWindow) {
+                MessageBoxW(hwnd, L"请先选择一个目标窗口。", L"提示", MB_OK);
+                return 0;
+            }
+            if (g_state.isPlaying && !g_state.isPaused) {
+                pausePlayback(hwnd);
+            } else if (g_state.isPaused) {
+                pausePlayback(hwnd);
+            } else {
+                startPlayback();
+            }
+            updatePlayButtonText(hwnd);
+            updateStatusText(hwnd);
+            return 0;
+        }
+
+        case BTN_STOP:
+            stopPlayback(hwnd);
+            updatePlayButtonText(hwnd);
+            updateStatusText(hwnd);
+            InvalidateRect(hwnd, NULL, TRUE);
+            return 0;
+
+        case BTN_SELECT_WIN: {
+            HHOOK hook = SetWindowsHookExW(WH_MOUSE_LL, SelectMouseProc,
+                                           GetModuleHandleW(NULL), 0);
+            if (!hook) {
+                MessageBoxW(hwnd, L"无法安装鼠标钩子，请重试。",
+                            L"错误", MB_ICONERROR);
+                return 0;
+            }
+
+            g_selectActive = true;
+            g_selectedHwnd = NULL;
+
+            SetWindowTextW(hwnd, L"AutoPiano - 点击目标窗口... (Esc 取消)");
+
+            MSG msg;
+            while (g_selectActive && GetMessage(&msg, NULL, 0, 0)) {
+                if (msg.message == WM_KEYDOWN && msg.wParam == VK_ESCAPE) {
+                    g_selectActive = false;
+                    break;
+                }
+                TranslateMessage(&msg);
+                DispatchMessage(&msg);
+            }
+
+            UnhookWindowsHookEx(hook);
+
+            SetWindowTextW(hwnd, L"AutoPiano - Identity V Auto Player");
+
+            if (g_selectedHwnd) {
+                g_state.targetWindow = g_selectedHwnd;
+                auto name = getWindowText(g_selectedHwnd);
+                wcscpy_s(g_state.targetWindowName, name.c_str());
+                HWND st = GetDlgItem(hwnd, STATIC_WIN);
+                if (st) {
+                    std::wstring txt = L"窗口: " + name;
+                    SetWindowTextW(st, txt.c_str());
+                }
+                updateStatusText(hwnd);
+            }
+            return 0;
+        }
+        }
+        return 0;
     }
-    for (int j = i; j < notel.size(); j++)
-    {
-        if (getScreenY(notel[j].etime, duration.count() / 1000.0f) > 200 || getScreenY(notel[j].stime, duration.count() / 1000.0f) < 0)
-        {
-            continue;
-        }
-        bool isDown = _getScreenY(notel[j].stime, duration.count() / 1000.0f) > 200;
-        float s;
-        if (whiteKey[notel[j].pitch % 12] && !isDown)
-            s = 0.25;
-        else if (whiteKey[notel[j].pitch % 12])
-            s = 0.5;
-        else if (!isDown)
-            s = 0.1;
-        else
-            s = 0.4;
-        COLORREF color = HSLtoRGB(notel[j].color, 0.5, s);
-        setfillcolor(color);
-        int sy = getScreenY(notel[j].stime, duration.count() / 1000.0f);
-        int ey = getScreenY(notel[j].etime, duration.count() / 1000.0f);
-        if (ey > 200)
-            ey = 200;
-        if (sy < 36)
-            sy = 36;
-        if (ey < 36)
-            ey = 36;
-        if (sy > 200)
-            sy = 200;
-        fillrectangle(getScreenX(notel[j].pitch), ey, getScreenX(notel[j].pitch) + 10, sy);
-        setlinecolor(0x000000);
-    }
-}
 
-void drawFileNotes(std::vector<NOTEL> notel, int track, int noteNum, std::string& filename, bool isPlaying = false)
-{
-    if (!isPlaying)
-        initgraph(360, 200, 1);
-    int h = isPlaying ? 1 : 2;
-    setlinestyle(PS_SOLID, 1);
+    case WM_TIMER: {
+        if (wParam == TIMER_POLL) {
+            bool f11Down = (GetAsyncKeyState(VK_F11) & 0x8000) != 0;
+            bool f10Down = (GetAsyncKeyState(VK_F10) & 0x8000) != 0;
 
-    float eTime;
-    if (notel.size() == 0)
-        eTime = 1;
-    else
-        eTime = notel[notel.size() - 1].etime;
-    for (int i = 0; i < notel.size(); i++)
-    {
-        COLORREF color = HSLtoRGB(notel[i].color, 0.5, 0.5);
-        setlinecolor(color);
-        line(notel[i].stime * 360 / eTime, (72 - notel[i].pitch) * h, notel[i].etime * 360 / eTime, (72 - notel[i].pitch) * h);
-    }
-    if (!isPlaying)
-    {
-        settextstyle(20, 0, _T("Consolas"));
-        outtextxy(0, 100, (LPCTSTR)("Name: " + filename).c_str());
-        outtextxy(0, 120, (LPCTSTR)("Track: " + std::to_string(track)).c_str());
-        outtextxy(0, 140, (LPCTSTR)("Note Num: " + std::to_string(noteNum)).c_str());
-        outtextxy(0, 160, (LPCTSTR)("Time: " + std::to_string(eTime) + " s").c_str());
-        outtextxy(0, 180, (LPCTSTR)(L"Please input a to play this file"));
-    }
-}
+            // F11: edge-triggered stop
+            if (f11Down && !g_f11WasDown) {
+                g_f11WasDown = true;
+                if (g_state.isPlaying) {
+                    stopPlayback(hwnd);
+                    updatePlayButtonText(hwnd);
+                }
+            }
+            if (!f11Down) g_f11WasDown = false;
 
-void PlayNotes(std::vector<NOTE> notes)
-{
+            // F10: edge-triggered play/pause/start
+            if (f10Down && !g_f10WasDown) {
+                g_f10WasDown = true;
+                if (g_state.hasFile && g_state.targetWindow) {
+                    if (g_state.isPlaying && !g_state.isPaused) {
+                        pausePlayback(hwnd);
+                    } else if (g_state.isPaused) {
+                        pausePlayback(hwnd);
+                    } else {
+                        startPlayback();
+                    }
+                    updatePlayButtonText(hwnd);
+                }
+            }
+            if (!f10Down) g_f10WasDown = false;
 
-    UpKeys();
-
-    initgraph(360, 270, 1);
-    setlinecolor(0x000000);
-    settextstyle(20, 0, _T("Consolas"));
-    setbkmode(1);
-
-    std::vector<NOTEL> notel = linkNotes(notes);
-    int i = 0;
-
-    auto start = std::chrono::high_resolution_clock::now() + std::chrono::milliseconds(1000);
-
-    bool isPlaying = false;
-    bool spacePressed = false;
-
-    std::string filename = "notes.txt";
-
-    drawFileNotes(notel, 0, 0, filename, true);
-
-    ExMessage msg;
-    int oldx = 0, oldy = 0;
-
-    while (i < notes.size())
-    {
-
-        for (int i = 0; i < 36; i++) {
-            if (downKey[i] <= 0)
-                downKey[i] = 0;
+            return 0;
         }
 
-        BeginBatchDraw();
-        peekmessage(&msg);
-        if (msg.message == WM_MOUSEMOVE)
-        {
-            oldx = msg.x;
-            oldy = msg.y;
-        }
-        else
-        {
-            msg.x = oldx;
-            msg.y = oldy;
-        }
+        if (wParam == TIMER_PLAYBACK) {
+            if (!g_state.isPlaying || g_state.isPaused) return 0;
+            if (!g_state.hasFile || g_state.notes.empty()) {
+                stopPlayback(hwnd);
+                updatePlayButtonText(hwnd);
+                return 0;
+            }
 
-        if (msg.message == WM_LBUTTONDOWN)
-        {
-            if (msg.y < 40 && isPlaying)
-            {
-                UpKeys();
-                float dur = msg.x / 360.0f * notes[notes.size() - 1].time;
-                start = std::chrono::high_resolution_clock::now() - std::chrono::milliseconds((int)(dur * 1000));
-                for (int j = 0; j < notes.size(); j++)
-                {
-                    if (notes[j].time > dur)
-                    {
-                        i = j;
-                        break;
+            long long now = GetTickCount64();
+            g_state.elapsedMs = now - g_state.startTick;
+            if (g_state.elapsedMs < 0) g_state.elapsedMs = 0;
+
+            while (g_state.noteIndex < (int)g_state.notes.size()) {
+                const auto& note = g_state.notes[g_state.noteIndex];
+                if (note.time * 1000.0f > g_state.elapsedMs) break;
+
+                // Check F11 mid-loop like the original console version
+                if (GetAsyncKeyState(VK_F11) & 0x8000) {
+                    stopPlayback(hwnd);
+                    updatePlayButtonText(hwnd);
+                    return 0;
+                }
+
+                int key = pitchToKey(note.pitch);
+                int idx = note.pitch - BASE_PITCH;
+                if (idx >= 0 && idx < KEY_COUNT) {
+                    if (note.type == NOTEType::NOTE_ON) {
+                        sendKeyDown(key);
+                        g_state.downKey[idx]++;
+                        g_state.KeyColor[idx] = note.color;
+                    } else {
+                        sendKeyUp(key);
+                        g_state.downKey[idx]--;
                     }
                 }
-                for (int j = 0; j < 36; j++)
-                {
-                    sendKeyMessageUp(pitchToKey(j + 36));
-                    KeyColor[j] = 0;
-                    downKey[j] -= downKey[j] == 0 ? 0 : 1;
-                }
+                g_state.noteIndex++;
             }
-            else if (msg.y < 40)
-            {
-                UpKeys();
-                isPlaying = false;
-                float dur = msg.x / 360.0f * notes[notes.size() - 1].time;
-                start = std::chrono::high_resolution_clock::now() - std::chrono::milliseconds((int)(dur * 1000));
-                for (int j = 0; j < notes.size(); j++)
-                {
-                    if (notes[j].time > dur)
-                    {
-                        i = j;
-                        break;
-                    }
-                }
-                for (int j = 0; j < 36; j++)
-                {
-                    sendKeyMessageUp(pitchToKey(j + 36));
-                    KeyColor[j] = 0;
-                    downKey[j] -= downKey[j] == 0 ? 0 : 1;
-                }
+
+            if (g_state.noteIndex >= (int)g_state.notes.size()) {
+                stopPlayback(hwnd);
+                updatePlayButtonText(hwnd);
+                return 0;
             }
+
+            InvalidateRect(hwnd, NULL, FALSE);
+            return 0;
         }
+        return 0;
+    }
 
-        auto now = std::chrono::high_resolution_clock::now();
-        auto duration = std::chrono::duration_cast<std::chrono::milliseconds>(now - start);
+    case WM_PAINT: {
+        PAINTSTRUCT ps;
+        HDC hdc = BeginPaint(hwnd, &ps);
+        RECT rc;
+        GetClientRect(hwnd, &rc);
+        int cw = rc.right;
+        int ch = rc.bottom;
 
-        clearrectangle(0, 36, 360, 270);
-        drawKeyboard();
+        HDC memDC = CreateCompatibleDC(hdc);
+        HBITMAP memBmp = CreateCompatibleBitmap(hdc, cw, ch);
+        auto oldBmp = SelectObject(memDC, memBmp);
 
-        drawNotes(notel, duration);
+        HBRUSH bgBrush = CreateSolidBrush(g_clr.bg);
+        FillRect(memDC, &rc, bgBrush);
+        DeleteObject(bgBrush);
 
-        setlinestyle(PS_SOLID, 1);
-        float t = duration.count() / 1000.0f / (float)notes[notes.size() - 1].time * 360.0;
-        int c = (1 - fmod(t, 1)) * 255;
-        setlinecolor(RGB(c, c, c));
-        line(t - 1, 36, t - 1, 40);
-        setlinecolor(0xffffff);
-        line(t, 36, t, 40);
-        setlinecolor(RGB(255 - c, 255 - c, 255 - c));
-        line(t + 1, 36, t + 1, 40);
+        int toolbarH = 50;
+        int keyboardH = 150;
+        int timelineH = 36;
+        int statusH = 22;
+        int rollH = ch - toolbarH - keyboardH - timelineH - statusH - 13;
+        if (rollH < 50) rollH = 50;
 
-        outtextxy(0, 40, (LPCTSTR)(std::to_string((int)(duration.count() / 1000.0f / (float)notes[notes.size() - 1].time * 100.0f)) + "%").c_str());
-        outtextxy(0, 60, (LPCTSTR)(std::to_string((int)(duration.count() / 1000.0f)) + "s/" + std::to_string((int)(notes[notes.size() - 1].time)) + "s").c_str());
+        int rollY = toolbarH + 4;
+        int keyboardY = rollY + rollH + 3;
+        int timelineY = keyboardY + keyboardH + 3;
+        int statusY = timelineY + timelineH + 3;
 
-        setlinestyle(PS_SOLID, 1);
-        while (i < notes.size() && duration.count() > notes[i].time * 1000)
-        {
+        drawPianoRoll(memDC, 10, rollY, cw - 20, rollH, g_state.elapsedMs);
+        drawKeyboard(memDC, 10, keyboardY, cw - 20, keyboardH);
+        drawTimeline(memDC, 10, timelineY, cw - 20, timelineH);
 
-            if (notes[i].type == NOTEType::NOTE_ON)
-            {
-                sendKeyMessageDown(pitchToKey(notes[i].pitch));
-                downKey[notes[i].pitch - 36]++;
-                KeyColor[notes[i].pitch - 36] = notes[i].color;
-            }
-            else if (notes[i].type == NOTEType::NOTE_OFF)
-            {
-                sendKeyMessageUp(pitchToKey(notes[i].pitch));
-                downKey[notes[i].pitch - 36]--;
-            }
-            putchar('\r');
-            for (int j = 0; j < 36; j++) {
-                if (downKey[j] != 0)
-                    putchar(downKey[j] + '0');
-                else
-                    putchar(' ');
-            }
-            printf(" %d/%zd", i, notes.size());
-            printf(" %ds/%ds", (int)(duration.count() / 1000), (int)(notes[notes.size() - 1].time));
-            i++;
-        }
-        EndBatchDraw();
-        if (GetAsyncKeyState(VK_F11) & 0x8000)
-        {
-            for (int j = 0; j < 36; j++)
-            {
-                sendKeyMessageUp(pitchToKey(j + 36));
-            }
-            break;
-        }
-        if (GetAsyncKeyState(VK_F10) & 0x8000)
-        {
-            if (!spacePressed)
-            {
-                spacePressed = true;
-                isPlaying = !isPlaying;
-            }
-        }
+        HPEN sepPen = CreatePen(PS_SOLID, 1, g_clr.border);
+        auto oldPen = SelectObject(memDC, sepPen);
+        MoveToEx(memDC, 0, toolbarH, NULL);
+        LineTo(memDC, cw, toolbarH);
+        MoveToEx(memDC, 0, statusY, NULL);
+        LineTo(memDC, cw, statusY);
+        SelectObject(memDC, oldPen);
+        DeleteObject(sepPen);
+
+        wchar_t statusBuf[512];
+        if (g_state.isPlaying && !g_state.isPaused)
+            swprintf_s(statusBuf, L"播放中  |  音符: %d/%zd",
+                       g_state.noteIndex, g_state.notes.size());
+        else if (g_state.isPaused)
+            swprintf_s(statusBuf, L"已暂停  |  音符: %d/%zd",
+                       g_state.noteIndex, g_state.notes.size());
         else
-            spacePressed = false;
-        if (!isPlaying)
-        {
-            start = std::chrono::high_resolution_clock::now() - duration;
-        }
+            swprintf_s(statusBuf, L"已停止  |  文件: %ls",
+                       g_state.hasFile ? wcsrchr(g_state.currentFilePath, L'\\') + 1 : L"(无)");
+
+        SetBkMode(memDC, TRANSPARENT);
+        SetTextColor(memDC, g_clr.textDim);
+        HFONT statusFont = CreateFontW(14, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+                                      DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                                      CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Microsoft YaHei");
+        auto oldFont = SelectObject(memDC, statusFont);
+        RECT statusRect = { 12, statusY + 2, cw - 12, statusY + statusH - 2 };
+        DrawTextW(memDC, statusBuf, -1, &statusRect, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        SelectObject(memDC, oldFont);
+        DeleteObject(statusFont);
+
+        BitBlt(hdc, 0, 0, cw, ch, memDC, 0, 0, SRCCOPY);
+        SelectObject(memDC, oldBmp);
+        DeleteObject(memBmp);
+        DeleteDC(memDC);
+        EndPaint(hwnd, &ps);
+        return 0;
     }
-    closegraph();
+
+    case WM_LBUTTONDOWN: {
+        POINT pt = { GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
+        if (PtInRect(&g_timelineRect, pt) && g_state.hasFile && g_state.totalTime > 0) {
+            float frac = (float)(pt.x - g_timelineRect.left) / (g_timelineRect.right - g_timelineRect.left);
+            if (frac < 0) frac = 0;
+            if (frac > 1) frac = 1;
+            long long newElapsed = (long long)(frac * g_state.totalTime * 1000);
+            releaseAllKeys();
+            g_state.noteIndex = 0;
+            for (int i = 0; i < (int)g_state.notes.size(); i++) {
+                if (g_state.notes[i].time * 1000 >= newElapsed) {
+                    for (int j = 0; j < i; j++) {
+                        if (g_state.notes[j].type == NOTEType::NOTE_ON) {
+                            int idx = g_state.notes[j].pitch - BASE_PITCH;
+                            if (idx >= 0 && idx < KEY_COUNT) g_state.downKey[idx]++;
+                        } else {
+                            int idx = g_state.notes[j].pitch - BASE_PITCH;
+                            if (idx >= 0 && idx < KEY_COUNT) g_state.downKey[idx]--;
+                        }
+                    }
+                    g_state.noteIndex = i;
+                    break;
+                }
+            }
+            g_state.elapsedMs = newElapsed;
+            if (g_state.isPlaying && !g_state.isPaused) {
+                g_state.startTick = GetTickCount64() - newElapsed;
+            }
+            InvalidateRect(hwnd, NULL, TRUE);
+        }
+        return 0;
+    }
+
+    case WM_MOUSEMOVE: {
+        g_state.oldMouseX = GET_X_LPARAM(lParam);
+        return 0;
+    }
+
+    case WM_ERASEBKGND:
+        return 1;
+
+    case WM_DESTROY:
+        KillTimer(hwnd, TIMER_PLAYBACK);
+        KillTimer(hwnd, TIMER_POLL);
+        timeEndPeriod(1);
+        releaseAllKeys();
+        PostQuitMessage(0);
+        return 0;
+    }
+    return DefWindowProcW(hwnd, uMsg, wParam, lParam);
 }
 
+int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
+    WNDCLASSEXW wc = {};
+    wc.cbSize = sizeof(WNDCLASSEXW);
+    wc.style = CS_HREDRAW | CS_VREDRAW;
+    wc.lpfnWndProc = WindowProc;
+    wc.hInstance = hInstance;
+    wc.hCursor = LoadCursor(NULL, IDC_ARROW);
+    wc.hbrBackground = (HBRUSH)(COLOR_WINDOW + 1);
+    wc.lpszClassName = L"AutoPianoWindow";
+    RegisterClassExW(&wc);
 
-using namespace std;
-using namespace smf;
+    HWND hwnd = CreateWindowExW(0, L"AutoPianoWindow", L"AutoPiano - Identity V Auto Player",
+                                WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+                                 CW_USEDEFAULT, CW_USEDEFAULT, 860, 800,
+                                NULL, NULL, hInstance, NULL);
+    if (!hwnd) return 1;
+    g_hwndMain = hwnd;
 
-std::string GetWindowNameByHWND(HWND hWnd)
-{
-    if (!hWnd || !IsWindow(hWnd)) return "";
-    int len = GetWindowTextLength(hWnd);
-    if (len <= 0) return "";
-    std::string title(len, L'\0');
-    GetWindowText(hWnd, &title[0], len + 1);
-    return title;
-}
+    ShowWindow(hwnd, nCmdShow);
+    UpdateWindow(hwnd);
 
-int main(int argc, char* argv[])
-{
-    vector<NOTE> notes;
-
-    std::string file;
-
-    cout << "Input the Name of the Window (or Enter): ";
-    std::string window;
-    getline(cin, window);
-
-    if (window != "")
-    {
-        while (true) {
-            hwnd = FindWindow(NULL, window.c_str());
-            if (hwnd != NULL)
-            {
-                break;
-            }
-            else {
-                system("cls");
-                cout << "Name Error, Please Retry.\n";
-                cout << "Input the Name of the Window (or Enter): ";
-                getline(cin, window);
-                if (window == "") goto branch;
-            }
-        }
+    MSG msg;
+    while (GetMessage(&msg, NULL, 0, 0)) {
+        TranslateMessage(&msg);
+        DispatchMessage(&msg);
     }
-    else
-    {
-    branch:
-        system("cls");
-        cout << "Click the Window: ";
-        hwnd = GetForegroundWindow();
-        char buf1[256] = { 0 };
-        GetClassName(hwnd, buf1, 256);
-        while (true) 
-        {
-            hwnd = GetForegroundWindow();
-            char buf2[256] = { 0 };
-            if (hwnd == NULL) continue;
-            GetClassName(hwnd, buf2, 256);
-            if (strcmp(buf1, buf2) != 0)
-            {
-                window = GetWindowNameByHWND(hwnd);
-                cout << window << "\n";
-                break;
-            }
-        }
-    }
-        
-
-    while (true) {
-
-        cout << "Input MIDI File: ";
-        cin >> file;
-
-        if (file == "exit")
-            break;
-        smf::MidiFile midifile;
-        midifile.read(file);
-        midifile.doTimeAnalysis();
-        midifile.linkNotePairs();
-        notes = parsePlayMidiFile(file);
-        vector<NOTEL> notel = linkNotes(notes);
-        int track = midifile.getTrackCount();
-        int noteNum = notel.size();
-
-        PlayNotes(notes);
-        cout << "\n";
-    }
-
-    return 0;
+    return (int)msg.wParam;
 }
