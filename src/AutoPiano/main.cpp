@@ -14,7 +14,9 @@
 #include <fstream>
 #include <sstream>
 #include <cmath>
+#include <cstdlib>
 #include <cstdio>
+#include <ctime>
 
 #include <MidiFile/MidiFile.h>
 
@@ -121,7 +123,6 @@ struct AppState {
     int downKey[KEY_COUNT] = {};
     int KeyColor[KEY_COUNT] = {};
 
-    int oldMouseX = 0;
     bool seeking = false;
 };
 
@@ -689,6 +690,35 @@ static void updateStatusText(HWND hwnd) {
     SetWindowTextW(st, buf);
 }
 
+static void seekTo(HWND hwnd, int mouseX) {
+    float frac = (float)(mouseX - g_timelineRect.left) / (g_timelineRect.right - g_timelineRect.left);
+    if (frac < 0) frac = 0;
+    if (frac > 1) frac = 1;
+    long long newElapsed = (long long)(frac * g_state.totalTime * 1000);
+    releaseAllKeys();
+    g_state.noteIndex = 0;
+    for (int i = 0; i < (int)g_state.notes.size(); i++) {
+        if (g_state.notes[i].time * 1000 >= newElapsed) {
+            for (int j = 0; j < i; j++) {
+                if (g_state.notes[j].type == NOTEType::NOTE_ON) {
+                    int idx = g_state.notes[j].pitch - BASE_PITCH;
+                    if (idx >= 0 && idx < KEY_COUNT) g_state.downKey[idx]++;
+                } else {
+                    int idx = g_state.notes[j].pitch - BASE_PITCH;
+                    if (idx >= 0 && idx < KEY_COUNT) g_state.downKey[idx]--;
+                }
+            }
+            g_state.noteIndex = i;
+            break;
+        }
+    }
+    g_state.elapsedMs = newElapsed;
+    if (g_state.isPlaying && !g_state.isPaused) {
+        g_state.startTick = GetTickCount64() - newElapsed;
+    }
+    InvalidateRect(hwnd, NULL, TRUE);
+}
+
 static LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
     switch (uMsg) {
     case WM_CREATE: {
@@ -748,7 +778,7 @@ static LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM l
         int keyboardY = toolbarH + 4 + rollH + 3;
         int timelineY = keyboardY + keyboardH + 3;
 
-        g_timelineRect = { 10, timelineY, cw - 20, timelineH };
+        g_timelineRect = { 10, timelineY, cw - 10, timelineY + timelineH };
 
         HWND staticStatus = GetDlgItem(hwnd, STATIC_WIN);
         if (staticStatus) {
@@ -911,7 +941,8 @@ static LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM l
             g_state.elapsedMs = now - g_state.startTick;
             if (g_state.elapsedMs < 0) g_state.elapsedMs = 0;
 
-            while (g_state.noteIndex < (int)g_state.notes.size()) {
+            int notesThisTick = 0;
+            while (g_state.noteIndex < (int)g_state.notes.size() && notesThisTick < 4) {
                 const auto& note = g_state.notes[g_state.noteIndex];
                 if (note.time * 1000.0f > g_state.elapsedMs) break;
 
@@ -935,6 +966,13 @@ static LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM l
                     }
                 }
                 g_state.noteIndex++;
+                notesThisTick++;
+                if (notesThisTick >= 2 && g_state.noteIndex < (int)g_state.notes.size()) {
+                    const auto& nextNote = g_state.notes[g_state.noteIndex];
+                    if (nextNote.time * 1000.0f <= g_state.elapsedMs) {
+                        Sleep(2 + (rand() % 4));
+                    }
+                }
             }
 
             if (g_state.noteIndex >= (int)g_state.notes.size()) {
@@ -1023,38 +1061,25 @@ static LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM l
     case WM_LBUTTONDOWN: {
         POINT pt = { GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
         if (PtInRect(&g_timelineRect, pt) && g_state.hasFile && g_state.totalTime > 0) {
-            float frac = (float)(pt.x - g_timelineRect.left) / (g_timelineRect.right - g_timelineRect.left);
-            if (frac < 0) frac = 0;
-            if (frac > 1) frac = 1;
-            long long newElapsed = (long long)(frac * g_state.totalTime * 1000);
-            releaseAllKeys();
-            g_state.noteIndex = 0;
-            for (int i = 0; i < (int)g_state.notes.size(); i++) {
-                if (g_state.notes[i].time * 1000 >= newElapsed) {
-                    for (int j = 0; j < i; j++) {
-                        if (g_state.notes[j].type == NOTEType::NOTE_ON) {
-                            int idx = g_state.notes[j].pitch - BASE_PITCH;
-                            if (idx >= 0 && idx < KEY_COUNT) g_state.downKey[idx]++;
-                        } else {
-                            int idx = g_state.notes[j].pitch - BASE_PITCH;
-                            if (idx >= 0 && idx < KEY_COUNT) g_state.downKey[idx]--;
-                        }
-                    }
-                    g_state.noteIndex = i;
-                    break;
-                }
-            }
-            g_state.elapsedMs = newElapsed;
-            if (g_state.isPlaying && !g_state.isPaused) {
-                g_state.startTick = GetTickCount64() - newElapsed;
-            }
-            InvalidateRect(hwnd, NULL, TRUE);
+            seekTo(hwnd, pt.x);
+            g_draggingTimeline = true;
+            SetCapture(hwnd);
         }
         return 0;
     }
 
     case WM_MOUSEMOVE: {
-        g_state.oldMouseX = GET_X_LPARAM(lParam);
+        if (g_draggingTimeline && g_state.hasFile && g_state.totalTime > 0) {
+            seekTo(hwnd, GET_X_LPARAM(lParam));
+        }
+        return 0;
+    }
+
+    case WM_LBUTTONUP: {
+        if (g_draggingTimeline) {
+            g_draggingTimeline = false;
+            ReleaseCapture();
+        }
         return 0;
     }
 
@@ -1073,6 +1098,7 @@ static LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM l
 }
 
 int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
+    srand((unsigned)time(NULL));
     WNDCLASSEXW wc = {};
     wc.cbSize = sizeof(WNDCLASSEXW);
     wc.style = CS_HREDRAW | CS_VREDRAW;

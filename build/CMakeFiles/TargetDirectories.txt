@@ -1,0 +1,3 @@
+C:/Users/shqdm/source/repos/AutoPiano/build/CMakeFiles/AutoPiano.dir
+C:/Users/shqdm/source/repos/AutoPiano/build/CMakeFiles/edit_cache.dir
+C:/Users/shqdm/source/repos/AutoPiano/build/CMakeFiles/rebuild_cache.dir
